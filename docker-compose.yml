@@ -1,0 +1,16 @@
+services:
+  bilibili-music:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: bilibili-music-api:latest
+    container_name: bilibili-music-api
+    restart: unless-stopped
+    ports:
+      - "18000:18000"
+    volumes:
+      # 将宿主机的 cookie 文件映射到容器内
+      # 这样更新 cookie 时只需替换宿主机文件，然后 docker-compose restart 即可
+      - ./www.bilibili.com_cookies.txt:/app/www.bilibili.com_cookies.txt:ro
+    environment:
+      - TZ=Asia/Shanghai
