@@ -13,7 +13,7 @@ import httpx
 from bilibili_api import search, video, Credential, select_client, request_settings
 
 # ==========================================
-# 🚀 核心防风控配置：切换底层请求库并伪装浏览器指纹
+# 🚀 核心防风控配置：稳定版指纹伪装
 # ==========================================
 select_client("curl_cffi") 
 request_settings.set("impersonate", "chrome116")
@@ -27,7 +27,7 @@ COOKIE_FILE = "www.bilibili.com_cookies.txt"
 def load_bilibili_credentials():
     """解析 NetScape 格式的 cookie 文件，提取 B 站所需凭证"""
     if not os.path.exists(COOKIE_FILE):
-        print(f"ℹ️ 未检测到 {COOKIE_FILE}，将以游客身份运行。")
+        print(f"ℹ️ 未检测到 {COOKIE_FILE}，将以游客身份运行。", flush=True)
         return None
 
     sessdata = ""
@@ -35,9 +35,8 @@ def load_bilibili_credentials():
     buvid3 = ""
 
     try:
-        # 防止 Docker 误将空文件挂载为文件夹
         if os.path.isdir(COOKIE_FILE):
-            print(f"❌ {COOKIE_FILE} 是一个目录，请删除它并创建一个真实的文件！")
+            print(f"❌ {COOKIE_FILE} 是一个目录，请删除它并创建一个真实的文件！", flush=True)
             return None
 
         with open(COOKIE_FILE, 'r', encoding='utf-8') as f:
@@ -60,14 +59,14 @@ def load_bilibili_credentials():
                             buvid3 = value
 
         if sessdata:
-            print("✅ 成功从 cookie 文件提取鉴权信息 (SESSDATA 已加载)。")
+            print("✅ 成功从 cookie 文件提取鉴权信息 (SESSDATA 已加载)。", flush=True)
             return Credential(sessdata=sessdata, bili_jct=bili_jct, buvid3=buvid3)
         else:
-            print(f"⚠️ 找到了 {COOKIE_FILE}，但里面没有有效的 SESSDATA，将以游客身份运行。")
+            print(f"⚠️ 找到了 {COOKIE_FILE}，但里面没有有效的 SESSDATA，将以游客身份运行。", flush=True)
             return None
 
     except Exception as e:
-        print(f"❌ 读取 {COOKIE_FILE} 失败: {str(e)}，将以游客身份运行。")
+        print(f"❌ 读取 {COOKIE_FILE} 失败: {str(e)}，将以游客身份运行。", flush=True)
         return None
 
 # 初始化鉴权凭证
@@ -101,7 +100,7 @@ def clean_title(title: str) -> str:
     return re.sub(cleaner, '', title)
 
 # ==========================================
-# 1. 搜索接口 (默认返回 10 条记录)
+# 1. 搜索接口 (支持 10 条结果与音质解析)
 # ==========================================
 @app.get("/music/search")
 async def search_music(request: Request, keyword: str = Query(..., description="搜索关键字")):
@@ -129,10 +128,29 @@ async def search_music(request: Request, keyword: str = Query(..., description="
             dl_info = await v.get_download_url(page_index=0)
             
             raw_play_url = ""
+            audio_quality = "未知音质"
+            
             if "dash" in dl_info and dl_info["dash"].get("audio"):
-                raw_play_url = dl_info["dash"]["audio"][0]["base_url"]
+                best_audio = dl_info["dash"]["audio"][0]
+                raw_play_url = best_audio["base_url"]
+                
+                audio_id = best_audio.get("id", 0)
+                if audio_id == 30216:
+                    audio_quality = "64kbps (低音质)"
+                elif audio_id == 30232:
+                    audio_quality = "132kbps (标准高音质)"
+                elif audio_id == 30280:
+                    audio_quality = "192kbps (极高音质)"
+                elif audio_id == 30250:
+                    audio_quality = "杜比全景声"
+                elif audio_id == 30251:
+                    audio_quality = "Hi-Res 无损"
+                else:
+                    audio_quality = f"代码: {audio_id}"
+
             elif "durl" in dl_info:
                 raw_play_url = dl_info["durl"][0]["url"]
+                audio_quality = "FLV 传统音频"
 
             proxy_url = ""
             if raw_play_url:
@@ -145,48 +163,43 @@ async def search_music(request: Request, keyword: str = Query(..., description="
                 "duration": duration_sec,
                 "album": "Bilibili",
                 "artist": author,
+                "quality": audio_quality, 
                 "url": proxy_url
             })
 
         return {"count": len(music_list), "musicinfo": music_list}
 
     except Exception as e:
-        print("\n❌ ================= 发生严重错误 ================= ❌")
+        print("\n❌ ================= 发生严重错误 ================= ❌", flush=True)
         traceback.print_exc()
-        print("❌ ================================================== ❌\n")
+        print("❌ ================================================== ❌\n", flush=True)
         return JSONResponse(status_code=500, content={"count": 0, "musicinfo": [], "error": str(e)})
 
 # ==========================================
-# 2. 代理转发接口 (支持 Range 与强制网页播放)
+# 2. 代理转发接口 (支持快进与强制网页播放)
 # ==========================================
 @app.get("/music/proxy")
 async def proxy_audio(request: Request, target: str = Query(...)):
-    # 构造基础的防盗链请求头
     req_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Referer": "https://www.bilibili.com" 
     }
 
-    # 透传 Range 请求头（支持拖拽进度条）
     range_header = request.headers.get("Range")
     if range_header:
         req_headers["Range"] = range_header
 
-    # 发起请求，开启流式读取
     req = http_client.build_request("GET", target, headers=req_headers)
     r = await http_client.send(req, stream=True)
 
-    # 提取关键长度头，但不直接使用 B 站的 Content-Type（防下载）
     resp_headers = {}
     for key in ["Accept-Ranges", "Content-Range", "Content-Length"]:
         if key.lower() in r.headers:
             resp_headers[key] = r.headers[key.lower()]
 
-    # 【修复下载变播放】：强行指明这是一个可以在浏览器内联播放的 MP4 音频流
     resp_headers["Content-Type"] = "audio/mp4"
     resp_headers["Content-Disposition"] = "inline; filename=\"audio.mp4\""
 
-    # 安全的流式生成器
     async def stream_generator():
         try:
             async for chunk in r.aiter_bytes():
@@ -194,7 +207,6 @@ async def proxy_audio(request: Request, target: str = Query(...)):
         finally:
             await r.aclose()
 
-    # 返回给前端：透传 B 站的状态码（如 206），并强制使用内联媒体类型
     return StreamingResponse(
         stream_generator(), 
         status_code=r.status_code, 
@@ -203,14 +215,12 @@ async def proxy_audio(request: Request, target: str = Query(...)):
     )
 
 if __name__ == "__main__":
-    # 【修复日志】：提取默认配置，注入本地时间戳格式
     log_config = LOGGING_CONFIG
     log_config["formatters"]["access"]["fmt"] = "[%(asctime)s] %(levelprefix)s %(client_addr)s - \"%(request_line)s\" %(status_code)s"
     log_config["formatters"]["default"]["fmt"] = "[%(asctime)s] %(levelprefix)s %(message)s"
     log_config["formatters"]["access"]["datefmt"] = "%Y-%m-%d %H:%M:%S"
     log_config["formatters"]["default"]["datefmt"] = "%Y-%m-%d %H:%M:%S"
 
-    # 启动应用
     uvicorn.run(
         "main:app", 
         host="0.0.0.0", 
