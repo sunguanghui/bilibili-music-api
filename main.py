@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 import uvicorn
+from uvicorn.config import LOGGING_CONFIG
 import httpx
 
 # B 站 API 导入
@@ -100,7 +101,7 @@ def clean_title(title: str) -> str:
     return re.sub(cleaner, '', title)
 
 # ==========================================
-# 1. 搜索接口 (已增加为 10 条记录)
+# 1. 搜索接口 (默认返回 10 条记录)
 # ==========================================
 @app.get("/music/search")
 async def search_music(request: Request, keyword: str = Query(..., description="搜索关键字")):
@@ -113,7 +114,6 @@ async def search_music(request: Request, keyword: str = Query(..., description="
             order_type=search.OrderVideo.TOTALRANK
         )
         
-        # 获取 10 条记录
         items = search_result.get("result", [])[:10]
         music_list = []
         
@@ -157,7 +157,7 @@ async def search_music(request: Request, keyword: str = Query(..., description="
         return JSONResponse(status_code=500, content={"count": 0, "musicinfo": [], "error": str(e)})
 
 # ==========================================
-# 2. 代理转发接口 (已支持 Range 快进快退与防盗链)
+# 2. 代理转发接口 (支持 Range 与强制网页播放)
 # ==========================================
 @app.get("/music/proxy")
 async def proxy_audio(request: Request, target: str = Query(...)):
@@ -167,7 +167,7 @@ async def proxy_audio(request: Request, target: str = Query(...)):
         "Referer": "https://www.bilibili.com" 
     }
 
-    # 如果前端/浏览器发起了 Range 请求（拖动了进度条），提取并透传给 B 站
+    # 透传 Range 请求头（支持拖拽进度条）
     range_header = request.headers.get("Range")
     if range_header:
         req_headers["Range"] = range_header
@@ -176,11 +176,15 @@ async def proxy_audio(request: Request, target: str = Query(...)):
     req = http_client.build_request("GET", target, headers=req_headers)
     r = await http_client.send(req, stream=True)
 
-    # 提取 B 站返回的支持分片播放的关键 Header
+    # 提取关键长度头，但不直接使用 B 站的 Content-Type（防下载）
     resp_headers = {}
-    for key in ["Accept-Ranges", "Content-Range", "Content-Length", "Content-Type"]:
+    for key in ["Accept-Ranges", "Content-Range", "Content-Length"]:
         if key.lower() in r.headers:
             resp_headers[key] = r.headers[key.lower()]
+
+    # 【修复下载变播放】：强行指明这是一个可以在浏览器内联播放的 MP4 音频流
+    resp_headers["Content-Type"] = "audio/mp4"
+    resp_headers["Content-Disposition"] = "inline; filename=\"audio.mp4\""
 
     # 安全的流式生成器
     async def stream_generator():
@@ -190,21 +194,29 @@ async def proxy_audio(request: Request, target: str = Query(...)):
         finally:
             await r.aclose()
 
-    # 返回给前端：透传 B 站的状态码（如 206）和关键 Header
+    # 返回给前端：透传 B 站的状态码（如 206），并强制使用内联媒体类型
     return StreamingResponse(
         stream_generator(), 
         status_code=r.status_code, 
         headers=resp_headers,
-        media_type=resp_headers.get("Content-Type", "audio/mpeg")
+        media_type="audio/mp4"
     )
 
 if __name__ == "__main__":
-    # 配置 Cloudflare Tunnel/反向代理支持，自动识别 HTTPS
+    # 【修复日志】：提取默认配置，注入本地时间戳格式
+    log_config = LOGGING_CONFIG
+    log_config["formatters"]["access"]["fmt"] = "[%(asctime)s] %(levelprefix)s %(client_addr)s - \"%(request_line)s\" %(status_code)s"
+    log_config["formatters"]["default"]["fmt"] = "[%(asctime)s] %(levelprefix)s %(message)s"
+    log_config["formatters"]["access"]["datefmt"] = "%Y-%m-%d %H:%M:%S"
+    log_config["formatters"]["default"]["datefmt"] = "%Y-%m-%d %H:%M:%S"
+
+    # 启动应用
     uvicorn.run(
         "main:app", 
         host="0.0.0.0", 
         port=18000, 
         reload=False,
         proxy_headers=True,      
-        forwarded_allow_ips="*"  
+        forwarded_allow_ips="*",
+        log_config=log_config
     )
