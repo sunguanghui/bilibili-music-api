@@ -15,7 +15,6 @@ from bilibili_api import search, video, Credential, select_client, request_setti
 # 🚀 核心防风控配置：切换底层请求库并伪装浏览器指纹
 # ==========================================
 select_client("curl_cffi") 
-# 【修改点】：将 chrome131 降级为兼容性更好的 chrome116
 request_settings.set("impersonate", "chrome116")
 
 # ==========================================
@@ -35,7 +34,7 @@ def load_bilibili_credentials():
     buvid3 = ""
 
     try:
-        # 增加一个判断，防止它依然是个文件夹
+        # 防止 Docker 误将空文件挂载为文件夹
         if os.path.isdir(COOKIE_FILE):
             print(f"❌ {COOKIE_FILE} 是一个目录，请删除它并创建一个真实的文件！")
             return None
@@ -101,7 +100,7 @@ def clean_title(title: str) -> str:
     return re.sub(cleaner, '', title)
 
 # ==========================================
-# 1. 搜索接口
+# 1. 搜索接口 (已增加为 10 条记录)
 # ==========================================
 @app.get("/music/search")
 async def search_music(request: Request, keyword: str = Query(..., description="搜索关键字")):
@@ -114,8 +113,8 @@ async def search_music(request: Request, keyword: str = Query(..., description="
             order_type=search.OrderVideo.TOTALRANK
         )
         
-        # 获取 5 条记录
-        items = search_result.get("result", [])[:5]
+        # 获取 10 条记录
+        items = search_result.get("result", [])[:10]
         music_list = []
         
         for item in items:
@@ -158,30 +157,54 @@ async def search_music(request: Request, keyword: str = Query(..., description="
         return JSONResponse(status_code=500, content={"count": 0, "musicinfo": [], "error": str(e)})
 
 # ==========================================
-# 2. 代理转发接口
+# 2. 代理转发接口 (已支持 Range 快进快退与防盗链)
 # ==========================================
 @app.get("/music/proxy")
-async def proxy_audio(target: str = Query(...)):
-    headers = {
+async def proxy_audio(request: Request, target: str = Query(...)):
+    # 构造基础的防盗链请求头
+    req_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Referer": "https://www.bilibili.com" 
     }
 
-    async def stream_generator():
-        req = http_client.build_request("GET", target, headers=headers)
-        r = await http_client.send(req, stream=True)
-        async for chunk in r.aiter_bytes():
-            yield chunk
-        await r.aclose()
+    # 如果前端/浏览器发起了 Range 请求（拖动了进度条），提取并透传给 B 站
+    range_header = request.headers.get("Range")
+    if range_header:
+        req_headers["Range"] = range_header
 
-    return StreamingResponse(stream_generator(), media_type="audio/mpeg")
+    # 发起请求，开启流式读取
+    req = http_client.build_request("GET", target, headers=req_headers)
+    r = await http_client.send(req, stream=True)
+
+    # 提取 B 站返回的支持分片播放的关键 Header
+    resp_headers = {}
+    for key in ["Accept-Ranges", "Content-Range", "Content-Length", "Content-Type"]:
+        if key.lower() in r.headers:
+            resp_headers[key] = r.headers[key.lower()]
+
+    # 安全的流式生成器
+    async def stream_generator():
+        try:
+            async for chunk in r.aiter_bytes():
+                yield chunk
+        finally:
+            await r.aclose()
+
+    # 返回给前端：透传 B 站的状态码（如 206）和关键 Header
+    return StreamingResponse(
+        stream_generator(), 
+        status_code=r.status_code, 
+        headers=resp_headers,
+        media_type=resp_headers.get("Content-Type", "audio/mpeg")
+    )
 
 if __name__ == "__main__":
+    # 配置 Cloudflare Tunnel/反向代理支持，自动识别 HTTPS
     uvicorn.run(
         "main:app", 
         host="0.0.0.0", 
         port=18000, 
         reload=False,
-        proxy_headers=True,      # 允许 FastAPI 读取 Cloudflare 传来的协议头
-        forwarded_allow_ips="*"  # 信任 Tunnel 转发过来的 IP
+        proxy_headers=True,      
+        forwarded_allow_ips="*"  
     )

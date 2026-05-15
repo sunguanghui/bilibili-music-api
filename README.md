@@ -5,13 +5,12 @@
 ## ✨ 核心特性
 
 * **突破防盗链**：内置流媒体代理转发（`/music/proxy`），无需前端配置 Referer 即可直接在浏览器或 H5 播放器中发声。
+* **支持进度条拖拽 (Seeking)**：代理接口完整透传 `Range` 请求头，支持 HTTP 206 Partial Content 分片传输，实现音频的秒级快进快退。
 * **极强防风控机制**：
-* 底层采用 `curl_cffi` 库，深度伪装为 `Chrome 116` 浏览器原生 TLS 指纹。
-* 内置请求并发控制（0.5秒安全延迟），极大降低被 B 站 Wbi 拦截的概率。
-
-
+  * 底层采用 `curl_cffi` 库，深度伪装为 `Chrome 116` 浏览器原生 TLS 指纹。
+  * 已移除旧版的强制请求延迟以大幅提升响应速度，配合底层指纹伪装实现安全且高效的流媒体获取。
 * **智能 Cookie 解析**：支持自动识别并加载同级目录下的 Netscape 格式 `cookies.txt` 文件，自动提取高权限鉴权凭证（SESSDATA / bili_jct / buvid3）。
-* **完美适配内网穿透**：已开启 `proxy_headers`，完美兼容 Cloudflare Tunnel、Nginx 等反向代理，自动识别并返回正确的 `https` 协议链接。
+* **完美适配内网穿透**：已开启 `proxy_headers`，完美兼容 Cloudflare Tunnel、Nginx 等反向代理，自动识别并返回正确的 `https` 协议链接，拒绝 Mixed Content 混合内容报错。
 
 ---
 
@@ -64,7 +63,7 @@ docker compose logs -f
 
 ### 1. 歌曲搜索接口
 
-提供基于关键字的综合搜索，默认返回前 5 条相关结果。
+提供基于关键字的综合搜索，默认返回前 **10** 条相关结果。
 
 * **请求路径：** `/music/search`
 * **请求方法：** `GET`
@@ -84,7 +83,7 @@ GET https://你的域名或IP:18000/music/search?keyword=周杰伦
 
 ```json
 {
-    "count": 5,
+    "count": 10,
     "musicinfo": [
         {
             "id": "BV1wJ411e7oK",
@@ -101,16 +100,16 @@ GET https://你的域名或IP:18000/music/search?keyword=周杰伦
 
 ### 2. 流媒体代理接口 (内部调用)
 
-用于突破 B 站防盗链，前端**不需要**主动请求此接口，直接使用搜索接口返回的 `url` 字段即可。
+用于突破 B 站防盗链并支持媒体流分片传输。前端**不需要**主动请求此接口，直接将搜索接口返回的 `url` 字段赋值给播放器即可。
 
 * **请求路径：** `/music/proxy`
-* **说明：** 接收 B 站原始 CDN 媒体流地址，在后端伪造 `Referer` 头后，将音频流以 `audio/mpeg` 格式实时转发给客户端。
+* **说明：** 接收 B 站原始 CDN 媒体流地址，并在检测到前端发起 `Range` 请求时，透传范围参数请求 B 站，返回 206 状态码和对应片段的 `audio/mpeg` 流。
 
 ---
 
 ## 💻 客户端集成示例 (HTML5)
 
-由于接口已经处理了所有复杂的反爬与防盗链逻辑，在你的前端项目中调用变得极其简单。
+由于接口已经处理了所有复杂的反爬、防盗链以及分段传输逻辑，在前端调用变得极其简单。播放器支持随意拖动进度条。
 
 ```html
 <!DOCTYPE html>
@@ -129,7 +128,7 @@ GET https://你的域名或IP:18000/music/search?keyword=周杰伦
         async function searchMusic() {
             const keyword = document.getElementById('searchInput').value;
             // 替换为你的真实域名
-            const response = await fetch(`https://bilibili.gptclub.top/music/search?keyword=${keyword}`);
+            const response = await fetch(`https://bilibili.gptclub.top/music/search?keyword=${encodeURIComponent(keyword)}`);
             const data = await response.json();
             
             if (data.count > 0) {
@@ -159,7 +158,7 @@ A: 大概率是 Cookie 失效或当前 IP 遭到临时风控。
 3. 如果依然报错，可能是服务器 IP 被暂时拉黑，通常静置几小时后会自动解除。
 
 **Q: 如何修改每次返回的歌曲数量？**
-A: 修改 `main.py` 中 `items = search_result.get("result", [])[:5]` 这一行，将 `5` 改为你想要的数字即可（建议不超过 10，以免触发高频拦截）。
+A: 修改 `main.py` 中 `items = search_result.get("result", [])[:10]` 这一行，将 `10` 改为你想要的数字即可（建议不超过 15，以免触发高频拦截）。
 
 **Q: 如何更换 Cookie 文件而不用重新构建镜像？**
 A: Docker Compose 已经配置了 Volume 映射，你只需要通过 SFTP 或 SSH 将新的 `www.bilibili.com_cookies.txt` 替换掉物理机上的旧文件，然后输入 `docker compose restart` 重启容器即可瞬间生效。
